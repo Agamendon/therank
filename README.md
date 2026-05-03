@@ -12,3 +12,6 @@ accelerate config
 ```
 
 # TODO: revamp train.py to accept the new data format (passage + embedding)
+
+
+# If running with different CUDA version, change `uv.lock` tool sources and index!

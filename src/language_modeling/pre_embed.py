@@ -9,8 +9,12 @@ Saves sharded output to data-embedded/:
 import argparse
 import json
 import os
+import queue
+import threading
 
 import numpy as np
+import torch
+import torch.nn.functional as F
 from datasets import load_dataset
 from sentence_transformers import SentenceTransformer
 from tqdm import tqdm
@@ -69,11 +73,15 @@ def main():
     model.max_seq_length = args.max_length
 
     print("Loading Tevatron/wikipedia-nq-corpus ...")
-    dataset = load_dataset("Tevatron/wikipedia-nq-corpus", split=args.dataset_split)
+    dataset = load_dataset("Tevatron/wikipedia-nq-corpus", split=args.dataset_split, trust_remote_code=True, num_proc=os.cpu_count())
     total_docs = len(dataset)
     print(f"  {total_docs:,} documents")
 
     dtype = np.float16 if args.dtype == "float16" else np.float32
+
+    # Warmup encode sets Jina v3's LoRA task adapter; subsequent model() calls inherit it.
+    model.encode(["warmup"], task="retrieval.passage", show_progress_bar=False)
+    device = model.device
 
     shard_idx = 0
     shard_embeddings = []
@@ -81,48 +89,52 @@ def main():
     total_saved = 0
     embedding_dim = None
 
-    texts_batch = []
-    docids_batch = []
+    def prefetch_tokenized(ds, batch_size, queue_size=4):
+        """Tokenize in a background thread so CPU and GPU work overlaps.
 
-    def encode_and_accumulate(texts, docids):
-        nonlocal shard_idx, shard_embeddings, shard_docids, total_saved, embedding_dim
-        vecs = model.encode(
-            texts,
-            task="retrieval.passage",
-            batch_size=args.batch_size,
-            show_progress_bar=False,
-            convert_to_numpy=True,
-            normalize_embeddings=True,
-        )
-        if embedding_dim is None:
-            embedding_dim = vecs.shape[1]
+        HuggingFace tokenizers (Rust) release the GIL, so this thread runs
+        truly in parallel with the CUDA forward pass in the main thread.
+        """
+        q = queue.Queue(maxsize=queue_size)
+        sentinel = object()
 
-        for vec, doc_id in zip(vecs, docids):
-            shard_embeddings.append(vec)
-            shard_docids.append(doc_id)
-            if len(shard_embeddings) == args.shard_size:
-                shape = flush_shard(args.output_dir, shard_idx, shard_embeddings, shard_docids, dtype)
-                total_saved += shape[0]
-                print(f"  Saved shard {shard_idx:04d} — {total_saved:,} docs total")
-                shard_idx += 1
-                shard_embeddings = []
-                shard_docids = []
+        def worker():
+            for batch in ds.iter(batch_size=batch_size):
+                features = model.preprocess(batch["text"])
+                q.put((features, batch["docid"]))
+            q.put(sentinel)
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        while True:
+            item = q.get()
+            if item is sentinel:
+                break
+            yield item
 
     with tqdm(total=total_docs, desc="Embedding", unit="doc") as pbar:
-        for row in dataset:
-            texts_batch.append(row["text"])
-            docids_batch.append(row["docid"])
+        for features, docids in prefetch_tokenized(dataset, args.batch_size):
+            features = {k: v.to(device) if isinstance(v, torch.Tensor) else v
+                        for k, v in features.items()}
+            with torch.no_grad():
+                out = model(features)
+            vecs = F.normalize(out["sentence_embedding"], p=2, dim=1).to(torch.float32).cpu().numpy().astype(dtype)
 
-            if len(texts_batch) == args.batch_size:
-                encode_and_accumulate(texts_batch, docids_batch)
-                pbar.update(len(texts_batch))
-                texts_batch = []
-                docids_batch = []
+            if embedding_dim is None:
+                embedding_dim = vecs.shape[1]
 
-        # Flush remaining
-        if texts_batch:
-            encode_and_accumulate(texts_batch, docids_batch)
-            pbar.update(len(texts_batch))
+            for vec, doc_id in zip(vecs, docids):
+                shard_embeddings.append(vec)
+                shard_docids.append(doc_id)
+                if len(shard_embeddings) == args.shard_size:
+                    shape = flush_shard(args.output_dir, shard_idx, shard_embeddings, shard_docids, dtype)
+                    total_saved += shape[0]
+                    print(f"  Saved shard {shard_idx:04d} — {total_saved:,} docs total")
+                    shard_idx += 1
+                    shard_embeddings = []
+                    shard_docids = []
+
+            pbar.update(len(docids))
 
     # Flush last partial shard
     if shard_embeddings:

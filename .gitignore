@@ -3,3 +3,7 @@ data-embedded
 
 # venv
 .venv
+
+# everything claude
+CLAUDE.md
+.claude
